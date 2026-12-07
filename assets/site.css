@@ -620,13 +620,6 @@ a[href^="mailto:"]{overflow-wrap:anywhere}
 .vd-title { font-size: clamp(1.7rem, 2.6vw + 1rem, 2.4rem); margin: 0 0 4px; }
 .vd-sub { margin: 0; color: var(--soft); }
 .vd-prompt { font-size: 1.15rem; font-weight: 600; margin: 14px 0 16px; }
-.vd-switch { display: flex; align-items: flex-start; gap: 12px; margin: 0 0 14px; }
-.vd-switch input { flex: none; width: 22px; height: 22px; margin: 2px 0 0; accent-color: var(--navy); }
-.vd-switch label { line-height: 1.45; cursor: pointer; }
-.vd-wording { font-size: 1.15rem; line-height: 1.9; padding: 14px 16px; margin: 0 0 6px; border-left: 4px solid var(--mark); background: var(--paper); border-radius: 0 10px 10px 0; }
-.vd-wording .w { transition: color 0.6s ease, border-color 0.6s ease; border-bottom: 2px solid transparent; }
-.vd-wording .w.gone { color: transparent; border-bottom-color: var(--soft); user-select: none; }
-.vd-step { font-size: 0.9375rem; color: var(--soft); margin: 0 0 18px; }
 .vd-link { font: inherit; color: var(--navy); background: none; border: 0; padding: 0; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; min-height: 32px; }
 .vd-speech { margin: 8px 0 4px; }
 .vd-mic-row { display: flex; justify-content: center; margin: 10px 0 6px; }
@@ -639,8 +632,6 @@ a[href^="mailto:"]{overflow-wrap:anywhere}
 .vd-mic-note { text-align: center; margin: 6px auto 4px; max-width: 30em; }
 .vd-live { min-height: 1.5em; text-align: center; font-style: italic; color: var(--soft); margin: 6px 0; }
 .vd-or { text-align: center; margin: 4px 0 10px; }
-.vd-pack { border: 1px dashed var(--rule); border-radius: 12px; padding: 14px 16px; margin: 6px 0 14px; }
-.vd-pack p { margin: 0 0 10px; color: var(--soft); }
 .vd-type label { display: block; font-weight: 700; margin: 8px 0 6px; }
 .vd-type textarea { width: 100%; min-height: 7.5em; font: inherit; font-size: 1.0625rem; line-height: 1.5; color: var(--ink); background: var(--paper); border: 1.5px solid var(--soft); border-radius: 10px; padding: 12px; margin: 0 0 12px; resize: vertical; }
 .vd-type textarea:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
@@ -666,9 +657,6 @@ a[href^="mailto:"]{overflow-wrap:anywhere}
 .vd-actions { display: flex; flex-wrap: wrap; gap: 10px; margin: 16px 0 6px; }
 .vd-answer { margin: 14px 0 0; padding: 14px 16px; border-left: 4px solid var(--mark); background: var(--paper); border-radius: 0 10px 10px 0; font-size: 1.1rem; line-height: 1.6; }
 .vd-answer p { margin: 0; }
-.vd-save { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 16px; margin: 22px 0 0; padding-top: 16px; border-top: 1px solid var(--rule); }
-.vd-save .vd-switch { margin: 0; }
-.vd-best { font-weight: 700; }
 .vd-note { font-size: 0.9375rem; color: var(--soft); margin: 14px 0 0; }
 .vd-get { margin-top: 28px; padding: clamp(20px, 4vw, 32px); border-radius: 18px; background: var(--navy-deep); color: var(--on-navy); }
 .vd-get h2 { font-size: clamp(1.5rem, 2vw + 1rem, 2rem); margin: 0 0 10px; color: #fff; }
@@ -678,8 +666,14 @@ a[href^="mailto:"]{overflow-wrap:anywhere}
 .vd-soon { font-weight: 700; color: var(--mark) !important; }
 .vd-badges { margin: 4px 0 14px; }
 .vd-small { margin-top: 22px; }
-@media (prefers-reduced-motion: reduce) { .vd-wording .w { transition: none; } .vd-mic.on { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .vd-mic.on { animation: none; } }
 /* home page teaser */
 .use-cta { margin: 18px 0 0; }
 /* .try-btn was written for links; on a <button> drop the browser's border and use the site font */
 button.try-btn { border: 0; font: inherit; font-weight: 700; font-size: 1rem; cursor: pointer; }
+
+.vd-once { margin: -6px 0 14px; color: var(--soft); font-size: 0.9375rem; }
+.vd-had { font-size: 1.1rem; font-weight: 600; background: var(--sheet); border: 1px solid var(--rule); border-radius: 14px; padding: 16px 18px; margin: 0; }
+.vd-get-after { border: 3px solid var(--mark); }
+.vd-ts { position: fixed; bottom: 12px; right: 12px; z-index: 50; }
+.vd-mic:disabled, button.try-btn:disabled { opacity: 0.6; cursor: progress; }

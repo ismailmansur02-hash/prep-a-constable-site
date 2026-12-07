@@ -1,9 +1,15 @@
-/* Verbal Drills on the website. The drills, their wording and the marking come from the app
-   (assets/verbal-drills-engine.js, window.PACDrills, built from the app's own code). This file is the page.
+/* Verbal Drills on the website: one free go. The drills, their wording and the marking come from the
+   app (assets/verbal-drills-engine.js, window.PACDrills, built from the app's own code). This file is
+   the page.
 
-   Privacy: nothing leaves the browser. The microphone is offered only where the browser can turn speech
-   into text ON THE DEVICE (SpeechRecognition with processLocally); everywhere else the answer is typed.
-   Scores are kept in localStorage only if the visitor ticks "Remember my scores on this device". */
+   Speech works as in the app: the recording (MediaRecorder, so Safari and iPhone as well as Chrome,
+   Firefox and Android) goes to our web-drill endpoint, which passes it to xAI and returns the text.
+   The xAI key never reaches the browser. Cloudflare Turnstile (invisible, loaded only when a go is
+   submitted) proves a person is asking. Typing is the fallback when the microphone is refused or the
+   upload fails.
+
+   One free go: after one marked attempt, spoken or typed, every drill locks. The lock is a flag in
+   localStorage and, on the server, one go per hashed IP address per 30 days. */
 (function () {
   "use strict";
   var E = window.PACDrills;
@@ -11,57 +17,103 @@
   var root = document.getElementById("vd-app");
   if (!E || !root) return;
 
-  var KEY = "pac.verbalDrills.v1";
+  var USED_KEY = "pac.verbalDrills.used";
+  var MAX_SECONDS = 60;
+  var UPLOAD_TIMEOUT_MS = 35000;
   var PROMPTS = {
     caution: "Give the caution, word for word.",
     "esd-arrest": "Give the arrest wording after a positive roadside breath test, word for word."
   };
+  var RECORDING_LINE = "Your recording is sent to our speech provider to be transcribed and is not stored.";
   var drills = E.drills();
   var free = drills.filter(function (d) { return d.free; });
-  var steps = E.MEMORY_STEPS.length;
 
-  // ---------------------------------------------------------------- saved progress (opt-in)
-  var progress = {}; // { id: { best, attempts, step } } for this visit; saved only when remembered
-  var remember = false;
-  function load() {
-    try {
-      var raw = window.localStorage.getItem(KEY);
-      if (!raw) return;
-      var data = JSON.parse(raw);
-      if (data && data.v === 1 && data.drills && typeof data.drills === "object") {
-        remember = true;
-        free.forEach(function (d) {
-          var p = data.drills[d.id];
-          if (p && typeof p === "object") progress[d.id] = {
-            best: clampInt(p.best, 0, 100), attempts: clampInt(p.attempts, 0, 100000), step: clampInt(p.step, 0, steps - 1)
-          };
-        });
-      }
-    } catch (e) { /* storage blocked or damaged: start fresh */ }
+  // ---------------------------------------------------------------- the one-go flag
+  function usedHere() {
+    try { return !!window.localStorage.getItem(USED_KEY); } catch (e) { return false; }
   }
-  function save() {
-    try {
-      if (remember) window.localStorage.setItem(KEY, JSON.stringify({ v: 1, drills: progress }));
-      else window.localStorage.removeItem(KEY);
-    } catch (e) { /* storage blocked: progress lasts for this visit */ }
+  function markUsed() {
+    try { window.localStorage.setItem(USED_KEY, JSON.stringify({ v: 1, at: new Date().toISOString().slice(0, 10) })); } catch (e) { /* storage blocked: the server still counts the go */ }
   }
-  function clampInt(x, lo, hi) { x = Math.round(Number(x)); return isFinite(x) ? Math.min(hi, Math.max(lo, x)) : lo; }
-  function prog(id) { return progress[id] || (progress[id] = { best: 0, attempts: 0, step: 0 }); }
+  var used = usedHere();
 
-  // ---------------------------------------------------------------- speech, on the device only
-  var SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-  // "maybe": the browser has the on-device option; whether its speech pack is ready is asked only when
-  // the visitor taps the microphone, never on page load (some automated browsers crash on that call).
-  var speech = !SR || typeof SR.available !== "function" ? { state: "none", why: SR ? "nolocal" : "nosr" } : { state: "maybe" };
-  function checkSpeech() {
-    if (!SR) return Promise.resolve({ state: "none", why: "nosr" });
-    if (typeof SR.available !== "function") return Promise.resolve({ state: "none", why: "nolocal" });
-    var ask;
-    try { ask = SR.available({ langs: ["en-GB"], processLocally: true }); } catch (e) { return Promise.resolve({ state: "none", why: "nolocal" }); }
-    return Promise.resolve(ask).then(function (s) {
-      if (s === "available" || s === "downloadable" || s === "downloading") return { state: s };
-      return { state: "none", why: "nolocal" };
-    }, function () { return { state: "none", why: "nolocal" }; });
+  // ---------------------------------------------------------------- recording support
+  // The endpoint needs a Turnstile pass, so recording is offered only once the site key is configured.
+  var serverOn = !!(CONFIG.speechEndpoint && CONFIG.turnstileSiteKey);
+  var canRecord = !!(window.MediaRecorder && navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === "function");
+  // Chrome, Edge, Firefox and Android record WebM or Ogg (Opus); Safari records MP4 (AAC).
+  function recordingType() {
+    var options = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg;codecs=opus", "audio/ogg"];
+    for (var i = 0; i < options.length; i++) {
+      try { if (MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(options[i])) return options[i]; } catch (e) { /* ignore */ }
+    }
+    return "";
+  }
+  function extensionFor(type) {
+    type = String(type || "").toLowerCase();
+    if (type.indexOf("mp4") >= 0 || type.indexOf("aac") >= 0 || type.indexOf("m4a") >= 0) return "m4a";
+    if (type.indexOf("ogg") >= 0) return "ogg";
+    return "webm";
+  }
+
+  // ---------------------------------------------------------------- Cloudflare Turnstile (invisible)
+  var ts = { loading: null, id: null, wait: null };
+  function loadTurnstile() {
+    if (window.turnstile) return Promise.resolve(window.turnstile);
+    if (ts.loading) return ts.loading;
+    ts.loading = new Promise(function (resolve, reject) {
+      var s = document.createElement("script");
+      s.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+      s.async = true;
+      s.onload = function () { window.turnstile ? resolve(window.turnstile) : reject(new Error("turnstile")); };
+      s.onerror = function () { ts.loading = null; reject(new Error("turnstile")); };
+      document.head.appendChild(s);
+    });
+    return ts.loading;
+  }
+  // A fresh token for each go. No site key configured: no token (the endpoint then refuses, and the
+  // page falls back as it does for any failure).
+  function turnstileToken() {
+    if (!CONFIG.turnstileSiteKey) return Promise.resolve("");
+    return loadTurnstile().then(function (t) {
+      return new Promise(function (resolve, reject) {
+        var timer = setTimeout(function () { reject(new Error("turnstile timeout")); }, 20000);
+        ts.wait = { resolve: function (tok) { clearTimeout(timer); resolve(tok); }, reject: function (e) { clearTimeout(timer); reject(e); } };
+        if (ts.id === null) {
+          var box = document.createElement("div");
+          box.className = "vd-ts";
+          document.body.appendChild(box);
+          ts.id = t.render(box, {
+            sitekey: CONFIG.turnstileSiteKey,
+            action: "verbal-drill",
+            execution: "execute",
+            appearance: "interaction-only",
+            callback: function (tok) { if (ts.wait) ts.wait.resolve(tok); },
+            "error-callback": function () { if (ts.wait) ts.wait.reject(new Error("turnstile error")); },
+            "expired-callback": function () { /* a new token is asked for each go */ }
+          });
+        } else {
+          try { t.reset(ts.id); } catch (e) { /* first use */ }
+        }
+        t.execute(ts.id);
+      });
+    });
+  }
+
+  // ---------------------------------------------------------------- the endpoint
+  function post(body, isJson) {
+    var ctrl = typeof AbortController === "function" ? new AbortController() : null;
+    var timer = setTimeout(function () { if (ctrl) ctrl.abort(); }, UPLOAD_TIMEOUT_MS);
+    return fetch(CONFIG.speechEndpoint, {
+      method: "POST",
+      headers: isJson ? { "Content-Type": "application/json" } : undefined,
+      body: isJson ? JSON.stringify(body) : body,
+      signal: ctrl ? ctrl.signal : undefined,
+      credentials: "omit"
+    }).then(function (res) {
+      clearTimeout(timer);
+      return res.json().then(function (j) { return { status: res.status, body: j || {} }; }, function () { return { status: res.status, body: {} }; });
+    }, function (e) { clearTimeout(timer); throw e; });
   }
 
   // ---------------------------------------------------------------- small DOM helpers
@@ -85,18 +137,17 @@
   function svg(html) { var s = el("span", { class: "vd-ico" }); s.innerHTML = html; return s; }
 
   // ---------------------------------------------------------------- the page
-  var current = null;   // the drill being practised
-  var ui = {};          // elements of the open drill
-  var rec = null, listening = false, stopping = false, heardFinal = "", listenTimer = null;
+  var current = null, ui = {}, busy = false;
+  var rec = null, stream = null, chunks = [], recType = "", recTimer = null, tick = null, startedAt = 0;
 
   function picker() {
     var list = el("ul", { class: "vd-picker", "aria-label": "Drills" });
     drills.forEach(function (d) {
-      if (d.free) {
+      if (d.free && !used) {
         list.appendChild(el("li", null, [el("button", {
           type: "button", class: "vd-pick", "data-id": d.id, "aria-pressed": "false",
           onclick: function () { open(d.id, true); }
-        }, [el("span", { class: "vd-pick-title", text: d.title }), el("span", { class: "vd-pick-sub", text: d.sub }), el("span", { class: "vd-pick-tag", text: "Free" })])]));
+        }, [el("span", { class: "vd-pick-title", text: d.title }), el("span", { class: "vd-pick-sub", text: d.sub }), el("span", { class: "vd-pick-tag", text: "Free go" })])]));
       } else {
         list.appendChild(el("li", null, [el("a", { class: "vd-pick vd-locked", href: "#vd-get" }, [
           el("span", { class: "vd-pick-title" }, [svg(LOCK), " ", d.title]),
@@ -109,9 +160,11 @@
   }
 
   function getTheApp() {
-    var box = el("section", { class: "vd-get", id: "vd-get", "aria-labelledby": "vd-get-h" }, [
-      el("h2", { id: "vd-get-h", text: "Get the full set in the app" }),
-      el("p", { text: "The app adds GOWISELY for stop and search, and builds you up to each drill in parts, by first letters, by filling the gaps and by putting the words in order." })
+    var box = el("section", { class: "vd-get" + (used ? " vd-get-after" : ""), id: "vd-get", "aria-labelledby": "vd-get-h" }, [
+      el("h2", { id: "vd-get-h", text: used ? "Liked it? Get the full set of verbal drills in the Prep a Constable app" : "Get the full set in the app" }),
+      el("p", { text: used
+        ? "The app has the caution, GOWISELY for stop and search and the ESD arrest wording, as many goes as you like, and builds you up to each one in parts, by first letters, by filling the gaps and by putting the words in order."
+        : "The app adds GOWISELY for stop and search, as many goes as you like, and builds you up to each drill in parts, by first letters, by filling the gaps and by putting the words in order." })
     ]);
     var apple = CONFIG.appStoreUrl, play = CONFIG.playStoreUrl;
     if (CONFIG.showStoreButtons && (apple || play)) {
@@ -128,17 +181,19 @@
 
   function build() {
     root.textContent = "";
-    root.appendChild(el("h2", { class: "vd-label", text: "Choose a drill" }));
-    root.appendChild(picker());
+    root.appendChild(el("h2", { class: "vd-label", text: used ? "Drills" : "Choose a drill for your free go" }));
+    ui.picker = picker();
+    root.appendChild(ui.picker);
     ui.panel = el("div", { class: "vd-panel" });
     root.appendChild(ui.panel);
-    root.appendChild(getTheApp());
-    root.hidden = false;
+    ui.get = getTheApp();
+    root.appendChild(ui.get);
   }
 
   function open(id, focus) {
+    if (used || busy) return;
     var d = free.filter(function (x) { return x.id === id; })[0] || free[0];
-    stopListening(true);
+    cancelRecording();
     current = d;
     Array.prototype.forEach.call(root.querySelectorAll(".vd-pick[data-id]"), function (b) {
       b.setAttribute("aria-pressed", b.getAttribute("data-id") === d.id ? "true" : "false");
@@ -149,182 +204,108 @@
   }
 
   function drawPanel() {
-    var d = current, p = prog(d.id);
+    var d = current;
     ui.panel.textContent = "";
     ui.title = el("h2", { class: "vd-title", id: "vd-title", tabindex: "-1", text: d.title });
-    ui.memory = el("input", { type: "checkbox", id: "vd-mem", onchange: function () { drawWording(false); } });
-    ui.wording = el("div", { class: "vd-wording", id: "vd-wording", hidden: true });
-    ui.stepLine = el("p", { class: "vd-step", hidden: true });
     ui.speech = el("div", { class: "vd-speech" });
     ui.text = el("textarea", { id: "vd-text", rows: "4", autocomplete: "off", autocapitalize: "sentences", spellcheck: "false",
-      onkeydown: function (e) { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); check(ui.text.value, false); } } });
-    ui.typeBox = el("div", { class: "vd-type" }, [
-      el("label", { for: "vd-text", text: "Type it" }),
-      ui.text,
-      el("button", { type: "button", class: "try-btn", onclick: function () { check(ui.text.value, false); }, text: "Check my answer" })
-    ]);
+      onkeydown: function (e) { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); submitTyped(); } } });
+    ui.check = el("button", { type: "button", class: "try-btn", onclick: submitTyped, text: "Check my answer" });
+    ui.typeBox = el("div", { class: "vd-type" }, [el("label", { for: "vd-text", text: "Type it" }), ui.text, ui.check]);
+    ui.status = el("p", { class: "vd-status", id: "vd-status", role: "status", "aria-live": "polite" });
     ui.result = el("section", { class: "vd-result", id: "vd-result", hidden: true, "aria-labelledby": "vd-result-h" });
-    ui.best = el("span", { class: "vd-best" });
-    ui.remember = el("input", { type: "checkbox", id: "vd-remember", onchange: function () { remember = ui.remember.checked; save(); drawBest(); } });
-    ui.remember.checked = remember;
-
-    var card = el("article", { class: "vd-card", "aria-labelledby": "vd-title" }, [
+    ui.answerArea = el("div", { class: "vd-answer-area" }, [ui.speech, ui.typeBox]);
+    ui.panel.appendChild(el("article", { class: "vd-card", "aria-labelledby": "vd-title" }, [
       el("header", { class: "vd-head" }, [ui.title, el("p", { class: "vd-sub", text: d.sub })]),
       el("p", { class: "vd-prompt", text: PROMPTS[d.id] || "Say it word for word." }),
-      el("div", { class: "vd-switch" }, [ui.memory, el("label", { for: "vd-mem" }, [el("strong", { text: "Memory mode" }), " shows the wording and hides more of it each attempt"])]),
-      ui.wording, ui.stepLine,
-      ui.speech, ui.typeBox,
-      el("p", { class: "vd-status", id: "vd-status", role: "status", "aria-live": "polite" }),
+      el("p", { class: "vd-once", text: "You get one free go, spoken or typed." }),
+      ui.answerArea,
+      ui.status,
       ui.result,
-      el("div", { class: "vd-save" }, [el("div", { class: "vd-switch" }, [ui.remember, el("label", { for: "vd-remember", text: "Remember my scores on this device" })]), ui.best]),
       d.note ? el("p", { class: "vd-note" }, [el("strong", { text: "Note. " }), d.note]) : null
-    ]);
-    ui.status = card.querySelector("#vd-status");
-    ui.panel.appendChild(card);
-    drawSpeech();
-    drawWording(false);
-    drawBest();
+    ]));
+    drawSpeech(null);
   }
 
-  function say(msg) { ui.status.textContent = msg || ""; }
+  function say(msg) { if (ui.status) ui.status.textContent = msg || ""; }
 
-  // ---------------------------------------------------------------- memory mode
-  function drawWording(animate) {
-    var d = current, p = prog(d.id), on = ui.memory.checked;
-    ui.wording.hidden = !on;
-    ui.stepLine.hidden = !on;
-    if (!on) return;
-    var hidden = E.hiddenAt(d.id, p.step), before = animate && p.step > 0 ? E.hiddenAt(d.id, p.step - 1) : hidden;
-    ui.wording.textContent = "";
-    ui.wording.setAttribute("aria-label", "The wording, " + hidden.length + " of " + d.words.length + " words hidden");
-    var fresh = [];
-    d.words.forEach(function (w, i) {
-      var isHidden = hidden.indexOf(i) >= 0;
-      var span = el("span", { class: "w" });
-      if (isHidden) {
-        span.appendChild(sr("blank"));
-        span.appendChild(el("span", { "aria-hidden": "true", text: w }));
-        if (before.indexOf(i) >= 0) span.className = "w gone"; else fresh.push(span);
-      } else span.textContent = w;
-      ui.wording.appendChild(span);
-      ui.wording.appendChild(document.createTextNode(" "));
-    });
-    // the words this attempt hides fade out
-    if (fresh.length) requestAnimationFrame(function () { requestAnimationFrame(function () { fresh.forEach(function (s) { s.className = "w gone"; }); }); });
-    ui.stepLine.textContent = "";
-    ui.stepLine.appendChild(document.createTextNode("Step " + (p.step + 1) + " of " + steps + " · " + hidden.length + " of " + d.words.length + " words hidden "));
-    ui.stepLine.appendChild(el("button", { type: "button", class: "vd-link", text: "Start again", onclick: function () {
-      p.step = 0; save(); drawWording(false); say("Memory mode is back to the first step: every word is shown.");
-    } }));
-  }
-
-  // ---------------------------------------------------------------- the microphone
-  function drawSpeech() {
+  // ---------------------------------------------------------------- recording
+  // why: null (offer the microphone), "denied", "failed" or "unsupported" (typing only, with a reason)
+  function drawSpeech(why) {
     var box = ui.speech;
     box.textContent = "";
-    if (speech.state === "available" || speech.state === "maybe") {
-      ui.mic = el("button", { type: "button", class: "vd-mic", "aria-pressed": "false", onclick: toggleListening }, [svg(MIC), el("span", { class: "vd-mic-label", text: "Speak it" })]);
-      ui.live = el("p", { class: "vd-live", "aria-live": "polite" });
+    if (!why && !serverOn) why = "off";
+    if (!why && !canRecord) why = "unsupported";
+    if (!why) {
+      ui.mic = el("button", { type: "button", class: "vd-mic", "aria-pressed": "false", onclick: toggleRecording }, [svg(MIC), el("span", { class: "vd-mic-label", text: "Record your answer" })]);
+      ui.timer = el("p", { class: "vd-live", "aria-live": "off" });
+      box.appendChild(el("p", { class: "vd-mic-note", text: RECORDING_LINE }));
       box.appendChild(el("div", { class: "vd-mic-row" }, [ui.mic]));
-      box.appendChild(el("p", { class: "vd-mic-note", text: "Your browser turns your speech into text on this device. Nothing you say is recorded, kept or sent anywhere." }));
-      box.appendChild(ui.live);
+      box.appendChild(ui.timer);
       ui.typeBox.hidden = true;
       box.appendChild(el("p", { class: "vd-or" }, [el("button", { type: "button", class: "vd-link", text: "Type it instead", onclick: function () {
-        ui.typeBox.hidden = false; ui.text.focus();
+        if (busy) return; ui.typeBox.hidden = false; ui.text.focus();
       } })]));
-    } else if (speech.state === "downloadable" || speech.state === "downloading") {
-      ui.typeBox.hidden = false;
-      var dl = el("button", { type: "button", class: "vd-btn2", text: speech.state === "downloading" ? "Getting the speech pack…" : "Turn on speaking", disabled: speech.state === "downloading" || null, onclick: function () { install(dl); } });
-      box.appendChild(el("div", { class: "vd-pack" }, [
-        el("p", { text: "To speak your answer, your browser first downloads its English speech pack, once. After that it turns speech into text on this device, and nothing you say is sent anywhere." }), dl
-      ]));
-    } else if (speech.state === "none") {
-      ui.typeBox.hidden = false;
-      box.appendChild(el("p", { class: "vd-why", text: speech.why === "denied"
-        ? "The microphone is blocked for this site, so type it instead. You can allow it in your browser's site settings."
-        : "Speaking here needs a browser that turns speech into text on your own device, and this one doesn't, so type it instead. It's marked the same way. The app lets you say it out loud." }));
+      return;
     }
+    ui.mic = null;
+    ui.typeBox.hidden = false;
+    var msg = why === "denied" ? "The microphone is blocked for this site, so type it instead. You can allow it in your browser's settings."
+      : why === "failed" ? "Your recording didn't go through, so type it instead. Nothing has been used up."
+        : why === "off" ? "Recording isn't switched on here yet, so type it instead. It's marked the same way."
+          : "This browser can't record here, so type it instead. It's marked the same way.";
+    box.appendChild(el("p", { class: "vd-why", text: msg }));
   }
 
-  function install(btn) {
-    btn.disabled = true; btn.textContent = "Getting the speech pack…";
-    var done = function (ok) {
-      if (ok) { speech = { state: "available" }; drawSpeech(); say("Speaking is on. Tap Speak it when you're ready."); if (ui.mic) ui.mic.focus(); }
-      else { speech = { state: "none", why: "nolocal" }; drawSpeech(); say("The speech pack couldn't be downloaded, so type it instead."); }
-    };
-    try { Promise.resolve(SR.install({ langs: ["en-GB"], processLocally: true })).then(done, function () { done(false); }); }
-    catch (e) { done(false); }
-  }
+  function toggleRecording() { if (rec) stopRecording(); else startRecording(); }
 
-  function toggleListening() {
-    if (listening) { stopListening(false); return; }
-    if (speech.state === "available") { startListening(); return; }
-    ui.mic.disabled = true;
-    say("Checking your browser can do this on your device\u2026");
-    checkSpeech().then(function (s) {
-      speech = s;
-      if (s.state === "available") { say(""); drawSpeech(); if (ui.mic) ui.mic.focus(); startListening(); return; }
-      drawSpeech();
-      say(s.state === "none" ? "Your browser can't turn speech into text on this device, so type it instead." : "");
-      if (s.state === "none" && ui.text) ui.text.focus();
+  function startRecording() {
+    if (busy || used) return;
+    say("");
+    navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } }).then(function (s) {
+      stream = s;
+      recType = recordingType();
+      var opts = { audioBitsPerSecond: 64000 };
+      if (recType) opts.mimeType = recType;
+      try { rec = new MediaRecorder(stream, opts); } catch (e) { try { rec = new MediaRecorder(stream); } catch (e2) { endStream(); drawSpeech("unsupported"); return; } }
+      chunks = [];
+      rec.ondataavailable = function (ev) { if (ev.data && ev.data.size) chunks.push(ev.data); };
+      rec.onstop = onRecorded;
+      rec.start(1000);
+      startedAt = Date.now();
+      setMic(true);
+      say("Recording. Say it, then tap Stop.");
+      // about a minute at most
+      recTimer = setTimeout(function () { if (rec && rec.state === "recording") { say("That's the one-minute limit."); stopRecording(); } }, MAX_SECONDS * 1000);
+      tick = setInterval(showTime, 500); showTime();
+    }, function (err) {
+      var name = err && err.name;
+      drawSpeech(name === "NotAllowedError" || name === "SecurityError" ? "denied" : "unsupported");
+      say(name === "NotAllowedError" || name === "SecurityError" ? "The microphone was blocked, so type it instead." : "");
+      ui.text.focus();
     });
   }
 
-  function startListening() {
-    if (!SR) return;
-    var r;
-    try { r = new SR(); } catch (e) { speech = { state: "none", why: "nolocal" }; drawSpeech(); return; }
-    // on the device only: a browser without the setting is not used
-    if (!("processLocally" in r)) { speech = { state: "none", why: "nolocal" }; drawSpeech(); return; }
-    r.processLocally = true;
-    r.lang = "en-GB";
-    r.continuous = true;
-    r.interimResults = true;
-    r.maxAlternatives = 1;
-    heardFinal = ""; stopping = false; rec = r;
-    r.onresult = function (ev) {
-      var interim = "";
-      for (var i = ev.resultIndex; i < ev.results.length; i++) {
-        var t = ev.results[i][0] ? ev.results[i][0].transcript : "";
-        if (ev.results[i].isFinal) heardFinal = (heardFinal + " " + t).replace(/\s+/g, " ").trim();
-        else interim += t;
-      }
-      var shown = (heardFinal + " " + interim).trim();
-      ui.live.textContent = shown ? "Hearing you: “…" + shown.split(" ").slice(-12).join(" ") + "”" : "";
-    };
-    r.onerror = function (ev) {
-      var e = ev && ev.error;
-      if (e === "no-speech" || e === "aborted") return;
-      listening = false; stopping = true;
-      if (e === "not-allowed" || e === "service-not-allowed") speech = { state: "none", why: "denied" };
-      else speech = { state: "none", why: "nolocal" };
-      drawSpeech(); say(e === "not-allowed" || e === "service-not-allowed" ? "The microphone was blocked, so type it instead." : "Speaking isn't available here just now, so type it instead.");
-      if (ui.text) ui.text.focus();
-    };
-    r.onend = function () {
-      if (rec !== r) return;
-      if (listening && !stopping) { try { r.start(); return; } catch (e) { /* fall through and mark */ } }
-      listening = false; rec = null; clearTimeout(listenTimer);
-      setMic(false);
-      if (stopping && speech.state === "available") {
-        if (heardFinal) check(heardFinal, true);
-        else say("We didn't catch any speech. Try again, or type it instead.");
-      }
-    };
-    try { r.start(); } catch (e) { speech = { state: "none", why: "nolocal" }; drawSpeech(); return; }
-    listening = true; setMic(true);
-    hideResult();
-    say("Listening. Say it, then tap Stop and mark.");
-    // a forgotten microphone stops itself after two minutes
-    listenTimer = setTimeout(function () { if (listening) stopListening(false); }, 120000);
+  function showTime() {
+    if (!ui.timer) return;
+    var s = Math.min(MAX_SECONDS, Math.floor((Date.now() - startedAt) / 1000));
+    ui.timer.textContent = "0:" + (s < 10 ? "0" : "") + s + " of 1:00";
   }
 
-  function stopListening(abandon) {
-    if (!rec) return;
-    stopping = true;
-    if (abandon) { var r = rec; rec = null; listening = false; try { r.abort(); } catch (e) { /* gone */ } setMic(false); return; }
-    listening = false;
-    try { rec.stop(); } catch (e) { /* already stopped */ }
+  function stopRecording() {
+    clearTimeout(recTimer); clearInterval(tick);
+    if (rec && rec.state !== "inactive") { try { rec.stop(); } catch (e) { onRecorded(); } }
+  }
+
+  function cancelRecording() {
+    clearTimeout(recTimer); clearInterval(tick);
+    if (rec) { rec.onstop = null; try { if (rec.state !== "inactive") rec.stop(); } catch (e) { /* gone */ } }
+    rec = null; chunks = []; endStream();
+  }
+
+  function endStream() {
+    if (stream) { stream.getTracks().forEach(function (t) { try { t.stop(); } catch (e) { /* gone */ } }); }
+    stream = null;
   }
 
   function setMic(on) {
@@ -333,23 +314,81 @@
     ui.mic.classList.toggle("on", on);
     ui.mic.innerHTML = "";
     ui.mic.appendChild(svg(on ? STOP : MIC));
-    ui.mic.appendChild(el("span", { class: "vd-mic-label", text: on ? "Stop and mark" : "Speak it" }));
-    if (!on && ui.live) ui.live.textContent = "";
+    ui.mic.appendChild(el("span", { class: "vd-mic-label", text: on ? "Stop" : "Record your answer" }));
+    if (!on && ui.timer) ui.timer.textContent = "";
   }
 
-  // ---------------------------------------------------------------- marking and the result
-  function check(text, spoken) {
+  function onRecorded() {
+    var type = (rec && rec.mimeType) || recType || "audio/webm";
+    var blob = new Blob(chunks, { type: type.split(";")[0] });
+    rec = null; chunks = []; endStream(); setMic(false);
+    if (blob.size < 1000) { say("We didn't catch anything. Try again, or type it instead."); return; }
+    upload(blob);
+  }
+
+  function setBusy(on, msg) {
+    busy = on;
+    if (ui.mic) ui.mic.disabled = on;
+    if (ui.check) ui.check.disabled = on;
+    if (ui.text) ui.text.disabled = on;
+    say(msg || "");
+  }
+
+  function upload(blob) {
     var d = current;
-    if (!String(text || "").trim()) { say("Type the wording first, or use the microphone."); ui.text.focus(); return; }
-    var r = E.mark(d.id, text);
-    var p = prog(d.id);
-    p.attempts += 1;
-    p.best = Math.max(p.best, r.pct);
-    if (ui.memory.checked && p.step < steps - 1) p.step += 1;
-    save();
-    drawResult(r, spoken);
-    drawBest();
+    setBusy(true, "Marking your recording…");
+    turnstileToken().then(function (token) {
+      var form = new FormData();
+      form.append("drill", d.id);
+      form.append("token", token);
+      form.append("audio", blob, "drill." + extensionFor(blob.type));
+      return post(form, false);
+    }).then(function (r) {
+      setBusy(false);
+      if (r.status === 200 && r.body && typeof r.body.text === "string" && r.body.text.trim()) { finish(r.body.text, true); return; }
+      if (r.status === 429 && r.body && r.body.error === "used") { lockNow(true); return; }
+      if (r.status === 422) { say("We didn't catch any words. Try again, or type it instead."); return; }
+      uploadFailed();
+    }, function () { setBusy(false); uploadFailed(); });
+  }
+
+  function uploadFailed() {
+    drawSpeech("failed");
+    say("Your recording didn't go through, so type it instead.");
+    ui.text.focus();
+  }
+
+  // ---------------------------------------------------------------- typed go
+  function submitTyped() {
+    if (busy || used) return;
+    var text = ui.text.value;
+    if (!String(text || "").trim()) { say("Type the wording first."); ui.text.focus(); return; }
+    if (!serverOn) { finish(text, false); return; }
+    // the server counts a typed go too, so clearing the browser does not give another
+    setBusy(true, "Checking…");
+    turnstileToken().then(function (token) { return post({ action: "typed", token: token }, true); }).then(function (r) {
+      setBusy(false);
+      if (r.status === 429 && r.body && r.body.error === "used") { lockNow(true); return; }
+      finish(text, false);
+    }, function () {
+      // the server could not be asked: the go still counts on this device
+      setBusy(false); finish(text, false);
+    });
+  }
+
+  // ---------------------------------------------------------------- marking, then the lock
+  function finish(text, spoken) {
+    var r = E.mark(current.id, text);
+    if (!r) return;
+    markUsed();
+    used = true;
+    cancelRecording();
+    ui.answerArea.remove();
+    var once = ui.panel.querySelector(".vd-once");
+    if (once) once.remove();
     say("");
+    drawResult(r, spoken);
+    relock();
   }
 
   function drawResult(r, spoken) {
@@ -371,41 +410,48 @@
       el("span", { class: "t t-missed", text: "missed" }), " ", el("span", { class: "t t-wrong", text: "wrong word" }), " ", el("span", { class: "t t-close", text: "close enough" })
     ]));
     if (r.missed.length) box.appendChild(el("p", { class: "vd-missed" }, [el("strong", { text: r.passed ? "Still missed: " : "Missed: " }), r.missed.join(", ")]));
-    box.appendChild(el("p", { class: "vd-said" }, [el("strong", { text: spoken ? "What your browser heard: " : "What you typed: " }), "“" + r.said + "”"]));
+    box.appendChild(el("p", { class: "vd-said" }, [el("strong", { text: spoken ? "What we heard: " : "What you typed: " }), "“" + r.said + "”"]));
     var answer = el("blockquote", { class: "vd-answer", id: "vd-answer", hidden: true }, [el("p", { text: d.display })]);
     var show = el("button", { type: "button", class: "vd-btn2", "aria-expanded": "false", "aria-controls": "vd-answer", text: "Show answer", onclick: function () {
       var open = answer.hidden; answer.hidden = !open; show.setAttribute("aria-expanded", open ? "true" : "false"); show.textContent = open ? "Hide answer" : "Show answer";
     } });
-    box.appendChild(el("div", { class: "vd-actions" }, [
-      el("button", { type: "button", class: "try-btn", text: "Try again", onclick: tryAgain }), show
-    ]));
+    box.appendChild(el("div", { class: "vd-actions" }, [show]));
     box.appendChild(answer);
     box.hidden = false;
     h.focus();
   }
 
-  function hideResult() { ui.result.hidden = true; }
-
-  function tryAgain() {
-    hideResult();
-    ui.text.value = "";
-    drawWording(true);
-    say(ui.memory.checked ? "More of the wording is hidden this time." : "");
-    if (speech.state === "available" && ui.mic && ui.typeBox.hidden) ui.mic.focus(); else ui.text.focus();
+  // Every drill locked, and the prompt to get the app.
+  function relock() {
+    var label = root.querySelector(".vd-label");
+    if (label) label.textContent = "Drills";
+    var fresh = picker();
+    ui.picker.replaceWith(fresh); ui.picker = fresh;
+    var get = getTheApp();
+    ui.get.replaceWith(get); ui.get = get;
   }
 
-  function drawBest() {
-    var p = prog(current.id);
-    ui.best.textContent = p.attempts ? ("Best " + p.best + "% · " + p.attempts + (p.attempts === 1 ? " attempt" : " attempts") + (remember ? "" : " this visit")) : "";
+  // Locked before (or instead of) a go: on a later visit, or when the server says this address has had its go.
+  function lockNow(fromServer) {
+    markUsed();
+    used = true;
+    cancelRecording();
+    ui.panel.textContent = "";
+    ui.panel.appendChild(el("p", { class: "vd-had", tabindex: "-1", id: "vd-had", text: fromServer
+      ? "You've already had your free go from this connection. The full set of drills is in the app."
+      : "You've had your free go. The full set of drills is in the app." }));
+    relock();
+    var had = document.getElementById("vd-had");
+    if (had && fromServer) had.focus();
   }
 
   // ---------------------------------------------------------------- start
-  load();
   build();
+  if (used) { lockNow(false); return; }
   var start = (location.hash || "").slice(1);
   open(free.some(function (d) { return d.id === start; }) ? start : free[0].id, false);
   window.addEventListener("hashchange", function () {
     var id = (location.hash || "").slice(1);
-    if (free.some(function (d) { return d.id === id; }) && (!current || current.id !== id)) open(id, true);
+    if (!used && free.some(function (d) { return d.id === id; }) && (!current || current.id !== id)) open(id, true);
   });
 })();
