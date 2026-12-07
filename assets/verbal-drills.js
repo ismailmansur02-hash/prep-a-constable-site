@@ -58,10 +58,57 @@
     }
     return "";
   }
+  // Turn a browser recording (Safari's fragmented MP4/AAC, Chrome's WebM/Opus) into a 16 kHz mono
+  // 16-bit WAV, the plain format the app sends and xAI reads reliably. Returns null if it can't.
+  var WAV_MAX_BYTES = 1400 * 1024;
+  function encodeWav16(samples, rate) {
+    var n = samples.length;
+    var buf = new ArrayBuffer(44 + n * 2), v = new DataView(buf);
+    function str(o, s) { for (var i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); }
+    str(0, "RIFF"); v.setUint32(4, 36 + n * 2, true); str(8, "WAVE");
+    str(12, "fmt "); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+    v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+    str(36, "data"); v.setUint32(40, n * 2, true);
+    for (var i = 0; i < n; i++) { var s = Math.max(-1, Math.min(1, samples[i])); v.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true); }
+    return buf;
+  }
+  function toWav16k(blob) {
+    var AC = window.AudioContext || window.webkitAudioContext;
+    var OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+    var chosenRate = 16000;
+    if (!AC || !OAC || !blob.arrayBuffer) return Promise.resolve(null);
+    var ctx;
+    try { ctx = new AC(); } catch (e) { return Promise.resolve(null); }
+    return blob.arrayBuffer().then(function (ab) {
+      return new Promise(function (resolve, reject) {
+        var p = ctx.decodeAudioData(ab, resolve, reject);
+        if (p && typeof p.then === "function") p.then(resolve, reject);
+      });
+    }).then(function (audio) {
+      // 16 kHz unless that would pass the server's 1.5 MB file limit (about 45 s), then 8 kHz.
+      chosenRate = 44 + Math.ceil(audio.duration * 16000) * 2 > WAV_MAX_BYTES ? 8000 : 16000;
+      var rate = chosenRate;
+      var frames = Math.max(1, Math.ceil(audio.duration * rate));
+      var off = new OAC(1, frames, rate);
+      var src = off.createBufferSource();
+      src.buffer = audio;
+      src.connect(off.destination);
+      src.start(0);
+      return off.startRendering();
+    }).then(function (rendered) {
+      try { ctx.close(); } catch (e) { /* ignore */ }
+      return new Blob([encodeWav16(rendered.getChannelData(0), chosenRate)], { type: "audio/wav" });
+    }, function () {
+      try { ctx.close(); } catch (e) { /* ignore */ }
+      return null;
+    });
+  }
+
   function extensionFor(type) {
     type = String(type || "").toLowerCase();
     if (type.indexOf("mp4") >= 0 || type.indexOf("aac") >= 0 || type.indexOf("m4a") >= 0) return "m4a";
     if (type.indexOf("ogg") >= 0) return "ogg";
+    if (type.indexOf("wav") >= 0) return "wav";
     return "webm";
   }
 
@@ -333,7 +380,9 @@
     var blob = new Blob(chunks, { type: type.split(";")[0] });
     rec = null; chunks = []; endStream(); setMic(false);
     if (blob.size < 1000) { say("We didn't catch anything. Try again, or type it instead."); return; }
-    upload(blob);
+    // Send a plain 16 kHz WAV (as the app does) rather than the browser's own container.
+    setBusy(true, "Marking your recording…");
+    toWav16k(blob).then(function (wav) { upload(wav && wav.size >= 1000 ? wav : blob); }, function () { upload(blob); });
   }
 
   function setBusy(on, msg) {
