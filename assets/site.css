@@ -677,3 +677,72 @@ button.try-btn { border: 0; font: inherit; font-weight: 700; font-size: 1rem; cu
 .vd-get-after { border: 3px solid var(--mark); }
 .vd-ts { position: fixed; bottom: 12px; right: 12px; z-index: 50; }
 .vd-mic:disabled, button.try-btn:disabled { opacity: 0.6; cursor: progress; }
+
+/* ---------------------------------------------------------------- centred layout (Dec 2026)
+   Headings, intro text and the main buttons are centred on every home page section and on the
+   Verbal Drills page, so nothing important sits on the left. Long text stays a readable centred block
+   (about 640px); lists, answers and anything typed stay left-aligned inside their centred blocks. */
+:root { --read: 40rem; }
+
+/* hero: one centred column, the taster below it */
+.hero { grid-template-columns: minmax(0, 1fr) !important; justify-items: center; text-align: center; }
+.hero > div:first-child { max-width: 48rem; display: flex; flex-direction: column; align-items: center; }
+.hero h1 { margin-left: auto; margin-right: auto; }
+.hero .lede { max-width: var(--read); margin-left: auto; margin-right: auto; }
+.hero-try:not([hidden]) { display: block !important; }
+.hero-device { justify-self: center !important; position: static !important; }
+.get { width: 100%; max-width: var(--read); }
+
+/* section heads */
+.inside-head { grid-template-columns: minmax(0, 1fr) !important; justify-items: center; text-align: center; align-items: start; }
+.inside-head .lede { max-width: var(--read); margin-left: auto; margin-right: auto; }
+#how-it-works .wrap > .eyebrow,
+#how-it-works .wrap > h2 { text-align: center; }
+
+/* how you use it: centred text, the phone beneath */
+.use,
+.use.flip { grid-template-columns: minmax(0, 1fr) !important; justify-items: center; text-align: center; gap: 32px; }
+.use > div { max-width: var(--read); margin-left: auto; margin-right: auto; }
+.use p { max-width: var(--read); margin-left: auto; margin-right: auto; }
+.use .facts { max-width: 30rem; margin-left: auto; margin-right: auto; text-align: left; }
+.use .device,
+.use.flip .device { order: 0 !important; justify-self: center !important; width: min(100%, 270px); }
+.use-cta { display: flex; justify-content: center; }
+
+/* Companion smart search: centred like the rest of the band */
+.cc-try { grid-template-columns: minmax(0, 1fr) !important; justify-items: center; }
+.cc-smart { text-align: center !important; justify-self: center !important; max-width: var(--read); }
+
+/* price */
+.price { grid-template-columns: minmax(0, 1fr) !important; justify-items: center; text-align: center; }
+.price > div { width: 100%; max-width: var(--read); }
+.price-list li { text-align: center; }
+
+/* questions: a centred heading over a centred list of answers */
+.faq-grid { grid-template-columns: minmax(0, 1fr) !important; justify-items: center; }
+.faq-grid > div:first-child { text-align: center; }
+.faq-grid h2 { position: static !important; }
+.faq { width: 100%; max-width: 46rem; }
+
+/* Verbal Drills page */
+.vd-hero .wrap { text-align: center; }
+.vd-hero h1 { margin-left: auto; margin-right: auto; }
+.vd-hero .lede { max-width: var(--read); margin-left: auto; margin-right: auto; }
+.vd-app { margin-left: auto; margin-right: auto; }
+.vd-label,
+.vd-head,
+.vd-prompt,
+.vd-once,
+.vd-why,
+.vd-status,
+.vd-note,
+.vd-had { text-align: center; }
+.vd-type { text-align: center; }
+.vd-type textarea { text-align: left; }
+.vd-result h3,
+.vd-key,
+.vd-actions { justify-content: center; }
+.vd-get { text-align: center; }
+.vd-get p { margin-left: auto; margin-right: auto; }
+.vd-get .get-badges { justify-content: center; }
+.vd-small { text-align: center; max-width: var(--read); margin-left: auto; margin-right: auto; }
