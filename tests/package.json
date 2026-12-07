@@ -1,0 +1,12 @@
+{
+  "name": "prep-a-constable-site-tests",
+  "private": true,
+  "description": "Browser checks for the Verbal Drills page. Serves the site from this repository; the drill endpoint, Turnstile and the microphone are faked.",
+  "scripts": {
+    "test": "node --test --test-concurrency=1"
+  },
+  "devDependencies": {
+    "axe-core": "4.10.2",
+    "playwright": "1.63.0"
+  }
+}

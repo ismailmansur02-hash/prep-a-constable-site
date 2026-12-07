@@ -18,6 +18,7 @@
   if (!E || !root) return;
 
   var USED_KEY = "pac.verbalDrills.used";
+  var FLAG_DAYS = 30; // as long as the server keeps the address's hash
   var MAX_SECONDS = 60;
   var UPLOAD_TIMEOUT_MS = 35000;
   var PROMPTS = {
@@ -29,11 +30,19 @@
   var free = drills.filter(function (d) { return d.free; });
 
   // ---------------------------------------------------------------- the one-go flag
+  // { v: 2, until: <ms> }, kept 30 days. An expired, unreadable or older flag is removed and ignored.
   function usedHere() {
-    try { return !!window.localStorage.getItem(USED_KEY); } catch (e) { return false; }
+    var raw = null;
+    try { raw = window.localStorage.getItem(USED_KEY); } catch (e) { return false; }
+    if (!raw) return false;
+    var flag = null;
+    try { flag = JSON.parse(raw); } catch (e) { flag = null; }
+    if (flag && typeof flag.until === "number" && flag.until > Date.now()) return true;
+    try { window.localStorage.removeItem(USED_KEY); } catch (e) { /* blocked */ }
+    return false;
   }
   function markUsed() {
-    try { window.localStorage.setItem(USED_KEY, JSON.stringify({ v: 1, at: new Date().toISOString().slice(0, 10) })); } catch (e) { /* storage blocked: the server still counts the go */ }
+    try { window.localStorage.setItem(USED_KEY, JSON.stringify({ v: 2, until: Date.now() + FLAG_DAYS * 86400000 })); } catch (e) { /* storage blocked: the server still counts the go */ }
   }
   var used = usedHere();
 
@@ -252,6 +261,7 @@
     ui.typeBox.hidden = false;
     var msg = why === "denied" ? "The microphone is blocked for this site, so type it instead. You can allow it in your browser's settings."
       : why === "failed" ? "Your recording didn't go through, so type it instead. Nothing has been used up."
+        : why === "busy" ? "Recordings are busy right now, so type it instead. It's marked the same way, and nothing has been used up."
         : why === "off" ? "Recording isn't switched on here yet, so type it instead. It's marked the same way."
           : "This browser can't record here, so type it instead. It's marked the same way.";
     box.appendChild(el("p", { class: "vd-why", text: msg }));
@@ -348,13 +358,15 @@
       if (r.status === 200 && r.body && typeof r.body.text === "string" && r.body.text.trim()) { finish(r.body.text, true); return; }
       if (r.status === 429 && r.body && r.body.error === "used") { lockNow(true); return; }
       if (r.status === 422) { say("We didn't catch any words. Try again, or type it instead."); return; }
+      // another recording from here is still being transcribed, or today's recordings have run out
+      if (r.body && r.body.error === "busy") { uploadFailed("busy"); return; }
       uploadFailed();
     }, function () { setBusy(false); uploadFailed(); });
   }
 
-  function uploadFailed() {
-    drawSpeech("failed");
-    say("Your recording didn't go through, so type it instead.");
+  function uploadFailed(why) {
+    drawSpeech(why || "failed");
+    say(why === "busy" ? "Recordings are busy right now, so type it instead." : "Your recording didn't go through, so type it instead.");
     ui.text.focus();
   }
 
