@@ -14,5 +14,5 @@ window.PAC_SITE_CONFIG = {
   appStoreUrl: "",
   playStoreUrl: "",
   speechEndpoint: "https://uqekeszdgeumwjdbompd.supabase.co/functions/v1/web-drill",
-  turnstileSiteKey: ""
+  turnstileSiteKey: "0x4AAAAAAGkziJcH7D9oytfy"
 };
