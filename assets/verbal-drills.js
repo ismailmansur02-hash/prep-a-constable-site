@@ -259,7 +259,7 @@
     }
     ui.mic = null;
     ui.typeBox.hidden = false;
-    var msg = why === "denied" ? "The microphone is blocked for this site, so type it instead. You can allow it in your browser's settings."
+    var msg = why === "denied" ? "The microphone is blocked for this site, so type it instead. You can allow it in this site's settings."
       : why === "failed" ? "Your recording didn't go through, so type it instead. Nothing has been used up."
         : why === "busy" ? "Recordings are busy right now, so type it instead. It's marked the same way, and nothing has been used up."
         : why === "off" ? "Recording isn't switched on here yet, so type it instead. It's marked the same way."
